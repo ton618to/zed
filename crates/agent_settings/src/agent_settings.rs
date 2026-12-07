@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use settings::{
     DockPosition, DockSide, IntoGpui, LanguageModelParameters, LanguageModelSelection,
     NotifyWhenAgentWaiting, PlaySoundWhenAgentDone, RegisterSetting, Settings, SettingsContent,
-    SettingsStore, SidebarDockPosition, SidebarSide, ThinkingBlockDisplay, ToolPermissionMode,
-    update_settings_file, update_settings_file_with_completion,
+    SettingsStore, SidebarDockPosition, SidebarSide, ThinkingBlockDisplay,
+    ThreadsSidebarProjectSortOrder, ToolPermissionMode, update_settings_file,
+    update_settings_file_with_completion,
 };
 use util::ResultExt as _;
 
@@ -261,6 +262,7 @@ pub struct ThreadsSidebarSettings {
     pub auto_open: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
+    pub project_sort_order: ThreadsSidebarProjectSortOrder,
 }
 
 impl AgentSettings {
@@ -782,6 +784,7 @@ impl Settings for AgentSettings {
                     .unwrap()
                     .into_gpui()
                     .clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH),
+                project_sort_order: threads_sidebar.project_sort_order.unwrap(),
             },
             default_width: agent.default_width.unwrap().into_gpui(),
             default_height: agent.default_height.unwrap().into_gpui(),
@@ -1246,6 +1249,32 @@ mod tests {
             });
             assert_eq!(
                 AgentSettings::get_global(cx).threads_sidebar.auto_open,
+                expected
+            );
+        }
+
+        for (value, expected) in [
+            (
+                "\"recently_used\"",
+                ThreadsSidebarProjectSortOrder::RecentlyUsed,
+            ),
+            ("\"manual\"", ThreadsSidebarProjectSortOrder::Manual),
+            ("null", ThreadsSidebarProjectSortOrder::Manual),
+        ] {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(
+                        &format!(
+                            r#"{{"agent":{{"threads_sidebar":{{"project_sort_order":{value}}}}}}}"#
+                        ),
+                        cx,
+                    )
+                    .expect("user settings load");
+            });
+            assert_eq!(
+                AgentSettings::get_global(cx)
+                    .threads_sidebar
+                    .project_sort_order,
                 expected
             );
         }

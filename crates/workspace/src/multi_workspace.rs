@@ -20,7 +20,7 @@ use util::path_list::PathList;
 use zed_actions::agents_sidebar::{ImportThreads, ToggleThreadSwitcher};
 
 use agent_settings::AgentSettings;
-use settings::SidebarDockPosition;
+use settings::{SidebarDockPosition, ThreadsSidebarProjectSortOrder};
 use ui::{ContextMenu, right_click_menu};
 
 const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
@@ -2384,17 +2384,27 @@ impl Render for MultiWorkspace {
                             }
                         }),
                     )
-                    .on_action(
-                        cx.listener(|this: &mut Self, _: &MoveProjectUp, _window, cx| {
-                            let key = this.project_group_key_for_workspace(this.workspace(), cx);
-                            this.move_project_group_up(&key, cx);
-                        }),
-                    )
-                    .on_action(
-                        cx.listener(|this: &mut Self, _: &MoveProjectDown, _window, cx| {
-                            let key = this.project_group_key_for_workspace(this.workspace(), cx);
-                            this.move_project_group_down(&key, cx);
-                        }),
+                    .when(
+                        AgentSettings::get_global(cx)
+                            .threads_sidebar
+                            .project_sort_order
+                            == ThreadsSidebarProjectSortOrder::Manual,
+                        |el| {
+                            el.on_action(cx.listener(
+                                |this: &mut Self, _: &MoveProjectUp, _window, cx| {
+                                    let key =
+                                        this.project_group_key_for_workspace(this.workspace(), cx);
+                                    this.move_project_group_up(&key, cx);
+                                },
+                            ))
+                            .on_action(cx.listener(
+                                |this: &mut Self, _: &MoveProjectDown, _window, cx| {
+                                    let key =
+                                        this.project_group_key_for_workspace(this.workspace(), cx);
+                                    this.move_project_group_down(&key, cx);
+                                },
+                            ))
+                        },
                     )
                     .on_action(cx.listener(|this: &mut Self, _: &NextThread, window, cx| {
                         if let Some(sidebar) = &this.sidebar {

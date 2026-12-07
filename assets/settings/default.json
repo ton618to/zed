@@ -1208,6 +1208,8 @@
       "default_width": 300,
       // Automatically open the Threads Sidebar when opening a folder in an existing window.
       "auto_open": true,
+      // How to order project groups in the Threads Sidebar. Can be 'manual' or 'recently_used'.
+      "project_sort_order": "manual",
     },
     // Default fixed width when the agent panel is docked to the left or right and
     // `flexible` is false.

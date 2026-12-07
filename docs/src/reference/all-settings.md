@@ -217,6 +217,29 @@ Open the Settings Editor and search for “Threads Sidebar Auto Open”. Or add 
 }
 ```
 
+### Threads Sidebar Project Sort Order {#agent-threads-sidebar-project-sort-order}
+
+- Description: How to order project groups in the [Threads Sidebar](../ai/parallel-agents.md#threads-sidebar).
+- Setting: `agent.threads_sidebar.project_sort_order`
+- Default: `"manual"`
+
+**Options**
+
+- `"manual"`: Keep project groups in their manually arranged order.
+- `"recently_used"`: Order project groups by their most recently used thread (falling back to manual order for ties and projects without threads).
+
+Open the Settings Editor and search for “Threads Sidebar Project Sort Order”, or use the **Sort Projects** menu in the Threads Sidebar bottom bar. Or add this to your `settings.json`:
+
+```json [settings]
+{
+  "agent": {
+    "threads_sidebar": {
+      "project_sort_order": "recently_used"
+    }
+  }
+}
+```
+
 ## Agent UI Font Family {#agent-ui-font-family}
 
 - Description: Font family for agent responses in the Agent Panel.

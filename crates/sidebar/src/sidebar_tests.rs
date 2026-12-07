@@ -1113,6 +1113,40 @@ fn set_threads_sidebar_default_width(width: f32, cx: &mut App) {
     });
 }
 
+fn set_threads_sidebar_project_sort_order(order: ThreadsSidebarProjectSortOrder, cx: &mut App) {
+    SettingsStore::update_global(cx, |store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings
+                .agent
+                .get_or_insert_default()
+                .set_threads_sidebar_project_sort_order(Some(order));
+        });
+    });
+}
+
+fn sidebar_project_header_keys(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut VisualTestContext,
+) -> Vec<ProjectGroupKey> {
+    sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::ProjectHeader { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+fn project_path_and_key(path: &str) -> (PathList, ProjectGroupKey) {
+    let path_list = PathList::new(&[PathBuf::from(path)]);
+    let key = ProjectGroupKey::new(None, path_list.clone());
+    (path_list, key)
+}
+
 async fn save_n_test_threads(
     count: u32,
     project: &Entity<project::Project>,
@@ -1934,7 +1968,12 @@ async fn test_project_menu_moves_groups_to_top_and_bottom(cx: &mut TestAppContex
             expected_order
         );
         sidebar.read_with(cx, |sidebar, _| {
-            assert!(sidebar.project_header_menu_ix.is_none());
+            assert!(
+                sidebar
+                    .project_header_menu_handles
+                    .values()
+                    .all(|handle| !handle.is_deployed())
+            );
             assert_eq!(
                 sidebar
                     .contents
@@ -1989,6 +2028,189 @@ async fn test_project_menu_moves_groups_to_top_and_bottom(cx: &mut TestAppContex
         cx.dispatch_action(menu::Cancel);
         cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+async fn test_project_sort_order_recently_used(cx: &mut TestAppContext) {
+    let (fs, project_a) = init_multi_project_test(
+        &["/project-a", "/project-b", "/project-c", "/project-d"],
+        cx,
+    )
+    .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    for path in ["/project-b", "/project-c", "/project-d"] {
+        add_test_project(path, &fs, &multi_workspace, cx).await;
+    }
+
+    let (path_a, key_a) = project_path_and_key(util::path!("/project-a"));
+    let (path_b, key_b) = project_path_and_key(util::path!("/project-b"));
+    let (path_c, key_c) = project_path_and_key(util::path!("/project-c"));
+    let (_, key_d) = project_path_and_key(util::path!("/project-d"));
+    let jan = |day| chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, day, 0, 0, 0).unwrap();
+
+    save_thread_metadata_with_main_paths("thread-a", "Thread A", path_a.clone(), path_a, jan(1), cx);
+    save_thread_metadata_with_main_paths("thread-c", "Thread C", path_c.clone(), path_c, jan(3), cx);
+    cx.run_until_parked();
+
+    // Default is manual order (newly added projects prepend: d, c, b, a).
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_d.clone(), key_c.clone(), key_b.clone(), key_a.clone()]
+    );
+
+    // Switching to recently_used sorts by latest thread time, putting projects
+    // with no threads last in their original manual tie-break order (d before b).
+    cx.update(|_window, cx| {
+        set_threads_sidebar_project_sort_order(ThreadsSidebarProjectSortOrder::RecentlyUsed, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_c.clone(), key_a.clone(), key_d.clone(), key_b.clone()]
+    );
+
+    // Collapsing project-c must preserve its recently_used rank.
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_group_expanded(&key_c, false, cx);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_c.clone(), key_a.clone(), key_d.clone(), key_b.clone()]
+    );
+
+    // Adding a newer terminal thread in project-b moves project-b to the top.
+    save_terminal_metadata_with_main_paths("Terminal B", path_b.clone(), path_b, jan(4), cx);
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_b.clone(), key_c.clone(), key_a.clone(), key_d.clone()]
+    );
+
+    // Recording an interaction on project-a's thread moves project-a to the top.
+    let thread_a_id = thread_id_for(&acp::SessionId::new(Arc::from("thread-a")), cx);
+    cx.update(|_window, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.update_interacted_at(&thread_a_id, jan(5), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_a.clone(), key_b.clone(), key_c.clone(), key_d.clone()]
+    );
+
+    // Merely accessing (clicking/viewing) an older thread in project-c must NOT
+    // change project order (interacted_only semantics).
+    let thread_c_id = thread_id_for(&acp::SessionId::new(Arc::from("thread-c")), cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.record_thread_access(&thread_c_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_a.clone(), key_b.clone(), key_c.clone(), key_d.clone()]
+    );
+
+    // Switching back to manual restores the original manual order (d, c, b, a).
+    cx.update(|_window, cx| {
+        set_threads_sidebar_project_sort_order(ThreadsSidebarProjectSortOrder::Manual, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_d, key_c, key_b, key_a]
+    );
+}
+
+#[gpui::test]
+async fn test_project_sort_menu_and_manual_reorder_disabled_when_recently_used(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project_a) =
+        init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    for path in ["/project-b", "/project-c"] {
+        add_test_project(path, &fs, &multi_workspace, cx).await;
+    }
+
+    let (path_a, key_a) = project_path_and_key(util::path!("/project-a"));
+    let (path_b, key_b) = project_path_and_key(util::path!("/project-b"));
+    let (path_c, key_c) = project_path_and_key(util::path!("/project-c"));
+    let jan = |day| chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, day, 0, 0, 0).unwrap();
+
+    save_thread_metadata_with_main_paths("thread-a", "Thread A", path_a.clone(), path_a, jan(3), cx);
+    save_thread_metadata_with_main_paths("thread-b", "Thread B", path_b.clone(), path_b, jan(2), cx);
+    save_thread_metadata_with_main_paths("thread-c", "Thread C", path_c.clone(), path_c, jan(1), cx);
+    cx.run_until_parked();
+
+    let sort_handle = sidebar.read_with(cx, |sidebar, _| sidebar.sort_projects_menu_handle.clone());
+    let pick_sort_option = |selector: &'static str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| sort_handle.show(window, cx));
+        cx.run_until_parked();
+        simulate_frames(cx);
+        let bounds = cx.debug_bounds(selector).expect("sort menu item");
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    pick_sort_option("MENU_ITEM-Recently Used", cx);
+    assert_eq!(
+        cx.read(Sidebar::project_sort_order),
+        ThreadsSidebarProjectSortOrder::RecentlyUsed
+    );
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_a.clone(), key_b.clone(), key_c.clone()]
+    );
+
+    // Project header context menu hides manual reorder actions in recently_used mode.
+    let b_menu_handle = project_menu_handle(&sidebar, &key_b, cx);
+    cx.update(|window, cx| b_menu_handle.show(window, cx));
+    cx.run_until_parked();
+    simulate_frames(cx);
+    for selector in [
+        "MENU_ITEM-Move Up",
+        "MENU_ITEM-Move Down",
+        "MENU_ITEM-Move to Top",
+        "MENU_ITEM-Move to Bottom",
+    ] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector} should be hidden");
+    }
+    cx.update(|_window, cx| b_menu_handle.hide(cx));
+    cx.run_until_parked();
+
+    // MoveProjectDown does not reorder groups while in recently_used mode.
+    cx.dispatch_action(MoveProjectDown);
+    cx.run_until_parked();
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.project_group_keys()),
+        vec![key_c.clone(), key_b.clone(), key_a.clone()]
+    );
+
+    // Switching back to Manual restores manual order and reorder menu entries.
+    pick_sort_option("MENU_ITEM-Manual", cx);
+    assert_eq!(
+        cx.read(Sidebar::project_sort_order),
+        ThreadsSidebarProjectSortOrder::Manual
+    );
+    assert_eq!(
+        sidebar_project_header_keys(&sidebar, cx),
+        vec![key_c, key_b.clone(), key_a]
+    );
+
+    let b_menu_handle = project_menu_handle(&sidebar, &key_b, cx);
+    cx.update(|window, cx| b_menu_handle.show(window, cx));
+    cx.run_until_parked();
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("MENU_ITEM-Move to Top").is_some());
+    cx.update(|_window, cx| b_menu_handle.hide(cx));
 }
 
 #[gpui::test]
