@@ -28,6 +28,7 @@ use editor::Editor;
 use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
+use fs::Fs;
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
     FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
@@ -48,7 +49,7 @@ use remote::RemoteConnectionOptions;
 use ui::utils::platform_title_bar_height;
 
 use serde::{Deserialize, Serialize};
-use settings::{Settings as _, SettingsStore};
+use settings::{Settings as _, SettingsStore, ThreadsSidebarProjectSortOrder};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -989,6 +990,7 @@ pub struct Sidebar {
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
+    sort_projects_menu_handle: PopoverMenuHandle<ContextMenu>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     worktree_default_branches: HashMap<ProjectGroupKey, DefaultBranchCache>,
@@ -1020,12 +1022,17 @@ impl Sidebar {
 
         let mut previous_default_width =
             AgentSettings::get_global(cx).threads_sidebar.default_width;
+        let mut previous_project_sort_order = Self::project_sort_order(cx);
         cx.observe_global::<SettingsStore>(move |this, cx| {
-            let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
-            if previous_default_width != width {
-                previous_default_width = width;
+            let threads_sidebar = AgentSettings::get_global(cx).threads_sidebar;
+            if previous_default_width != threads_sidebar.default_width {
+                previous_default_width = threads_sidebar.default_width;
                 this.set_width(None, cx);
                 this.serialize(cx);
+            }
+            if previous_project_sort_order != threads_sidebar.project_sort_order {
+                previous_project_sort_order = threads_sidebar.project_sort_order;
+                this.update_entries(cx);
             }
         })
         .detach();
@@ -1165,6 +1172,7 @@ impl Sidebar {
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
+            sort_projects_menu_handle: PopoverMenuHandle::default(),
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
             worktree_default_branches: HashMap::new(),
@@ -1667,6 +1675,13 @@ impl Sidebar {
         };
 
         let groups = mw.project_groups(cx);
+        let project_sort_order = Self::project_sort_order(cx);
+        struct BuiltProjectGroup {
+            last_used_at: Option<DateTime<Utc>>,
+            header: ListEntry,
+            entries: Vec<ListEntry>,
+        }
+        let mut built_groups: Vec<BuiltProjectGroup> = Vec::with_capacity(groups.len());
         let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
@@ -2091,7 +2106,33 @@ impl Sidebar {
             };
             let has_threads = has_visible_rows || has_stored_thread_rows;
 
-            if !query.is_empty() {
+            let last_used_at = (project_sort_order == ThreadsSidebarProjectSortOrder::RecentlyUsed)
+                .then(|| {
+                    let latest_terminal = terminals
+                        .iter()
+                        .map(|terminal| terminal.metadata.created_at)
+                        .max();
+                    let latest_thread = if should_load_threads {
+                        threads
+                            .iter()
+                            .filter(|thread| thread.draft != Some(DraftKind::Empty))
+                            .map(|thread| Self::thread_display_time(&thread.metadata))
+                            .max()
+                    } else {
+                        Self::latest_stored_thread_time(
+                            ThreadMetadataStore::global(cx).read(cx),
+                            group_key,
+                            group_workspaces,
+                            &linked_worktree_path_lists,
+                            &resolve_workspace,
+                            cx,
+                        )
+                    };
+                    latest_terminal.max(latest_thread)
+                })
+                .flatten();
+
+            let (highlight_positions, has_notifications, group_entries) = if !query.is_empty() {
                 let workspace_highlight_positions =
                     fuzzy_match_positions(&query, &label).unwrap_or_default();
                 let workspace_matched = !workspace_highlight_positions.is_empty();
@@ -2160,25 +2201,19 @@ impl Sidebar {
                     .iter()
                     .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
 
-                project_header_indices.push(entries.len());
-                entries.push(ListEntry::ProjectHeader {
-                    key: group_key.clone(),
-                    label,
-                    highlight_positions: workspace_highlight_positions,
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
-                    is_active,
-                    has_threads,
-                });
-
+                let mut group_entries = Vec::new();
                 Self::push_entries_by_display_time(
-                    &mut entries,
+                    &mut group_entries,
                     matched_terminals,
                     matched_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
+                (
+                    workspace_highlight_positions,
+                    has_thread_notifications || has_terminal_notifications,
+                    group_entries,
+                )
             } else {
                 let has_terminal_notifications = terminals
                     .iter()
@@ -2206,30 +2241,47 @@ impl Sidebar {
                         .any(|t| notified_threads.contains(&t.metadata.thread_id))
                 };
 
-                project_header_indices.push(entries.len());
-                entries.push(ListEntry::ProjectHeader {
+                let mut group_entries = Vec::new();
+                if !is_collapsed {
+                    Self::push_entries_by_display_time(
+                        &mut group_entries,
+                        terminals,
+                        threads,
+                        &mut current_session_ids,
+                        &mut current_thread_ids,
+                    );
+                }
+                (
+                    Vec::new(),
+                    has_thread_notifications || has_terminal_notifications,
+                    group_entries,
+                )
+            };
+
+            built_groups.push(BuiltProjectGroup {
+                last_used_at,
+                header: ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
-                    highlight_positions: Vec::new(),
+                    highlight_positions,
                     has_running_threads,
                     waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
+                    has_notifications,
                     is_active,
                     has_threads,
-                });
+                },
+                entries: group_entries,
+            });
+        }
 
-                if is_collapsed {
-                    continue;
-                }
+        if project_sort_order == ThreadsSidebarProjectSortOrder::RecentlyUsed {
+            built_groups.sort_by_key(|group| std::cmp::Reverse(group.last_used_at));
+        }
 
-                Self::push_entries_by_display_time(
-                    &mut entries,
-                    terminals,
-                    threads,
-                    &mut current_session_ids,
-                    &mut current_thread_ids,
-                );
-            }
+        for built_group in built_groups {
+            project_header_indices.push(entries.len());
+            entries.push(built_group.header);
+            entries.extend(built_group.entries);
         }
 
         notified_threads.retain(|id| current_thread_ids.contains(id));
@@ -2747,7 +2799,7 @@ impl Sidebar {
                 }),
             )
             .block_mouse_except_scroll();
-        let header = header.when(!has_filter, |this| {
+        let header = header.when(!has_filter && Self::is_manual_project_sort(cx), |this| {
             let key = key.clone();
             let multi_workspace = self.multi_workspace.clone();
             this.on_drag(
@@ -3214,7 +3266,7 @@ impl Sidebar {
                         (index, keys.len())
                     })
                     .unwrap_or((None, 0));
-                let show_reorder_entries = total_groups >= 2;
+                let show_reorder_entries = total_groups >= 2 && Self::is_manual_project_sort(cx);
                 let can_move_up = group_index.is_some_and(|i| i > 0);
                 let can_move_down = group_index.is_some_and(|i| i + 1 < total_groups);
 
@@ -7157,6 +7209,129 @@ impl Sidebar {
             .anchor(gpui::Anchor::BottomRight)
     }
 
+    fn project_sort_order(cx: &App) -> ThreadsSidebarProjectSortOrder {
+        AgentSettings::get_global(cx)
+            .threads_sidebar
+            .project_sort_order
+    }
+
+    fn is_manual_project_sort(cx: &App) -> bool {
+        Self::project_sort_order(cx) == ThreadsSidebarProjectSortOrder::Manual
+    }
+
+    fn latest_stored_thread_time(
+        store: &ThreadMetadataStore,
+        group_key: &ProjectGroupKey,
+        group_workspaces: &[Entity<Workspace>],
+        linked_worktree_path_lists: &[PathList],
+        resolve_workspace: &impl Fn(&PathList) -> ThreadEntryWorkspace,
+        cx: &App,
+    ) -> Option<DateTime<Utc>> {
+        let group_host = group_key.host();
+        let row_time = |row: &ThreadMetadata| {
+            if row.is_draft()
+                && !matches!(
+                    draft_display_label_for_thread_metadata(
+                        row,
+                        &resolve_workspace(row.folder_paths()),
+                        cx,
+                    ),
+                    Some((_, DraftKind::WithContent))
+                )
+            {
+                return None;
+            }
+            Some(Self::thread_display_time(row))
+        };
+        let max_in_path = |path_list: &PathList| {
+            store
+                .entries_for_path(path_list, group_host)
+                .filter_map(row_time)
+                .max()
+        };
+
+        [
+            store
+                .entries_for_main_worktree_path(group_key.path_list(), group_host)
+                .filter_map(row_time)
+                .max(),
+            max_in_path(group_key.path_list()),
+            group_workspaces
+                .iter()
+                .map(|workspace| workspace_path_list(workspace, cx))
+                .filter(|paths| !paths.paths().is_empty())
+                .filter_map(|paths| max_in_path(&paths))
+                .max(),
+            linked_worktree_path_lists
+                .iter()
+                .filter_map(max_in_path)
+                .max(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    fn render_project_sort_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_sort = Self::project_sort_order(cx);
+        let label = |order| match order {
+            ThreadsSidebarProjectSortOrder::Manual => "Manual",
+            ThreadsSidebarProjectSortOrder::RecentlyUsed => "Recently Used",
+        };
+        let (anchor, attach) = if self.side(cx) == SidebarSide::Right {
+            (gpui::Anchor::BottomLeft, gpui::Anchor::TopLeft)
+        } else {
+            (gpui::Anchor::BottomRight, gpui::Anchor::TopRight)
+        };
+
+        PopoverMenu::new("sidebar-project-sort-menu")
+            .with_handle(self.sort_projects_menu_handle.clone())
+            .menu(move |window, cx| {
+                let fs = <dyn Fs>::global(cx);
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _cx| {
+                    menu = menu.header("Sort Projects");
+                    for order in [
+                        ThreadsSidebarProjectSortOrder::Manual,
+                        ThreadsSidebarProjectSortOrder::RecentlyUsed,
+                    ] {
+                        let fs = fs.clone();
+                        menu = menu.toggleable_entry(
+                            label(order),
+                            order == current_sort,
+                            IconPosition::End,
+                            None,
+                            move |_window, cx| {
+                                settings::update_settings_file(
+                                    fs.clone(),
+                                    cx,
+                                    move |settings, _cx| {
+                                        settings
+                                            .agent
+                                            .get_or_insert_default()
+                                            .set_threads_sidebar_project_sort_order(Some(order));
+                                    },
+                                );
+                            },
+                        );
+                    }
+                    menu
+                }))
+            })
+            .trigger_with_tooltip(
+                IconButton::new("sort-projects", IconName::ArrowDown10)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(current_sort == ThreadsSidebarProjectSortOrder::RecentlyUsed)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
+                move |_window, cx| Tooltip::with_meta("Sort Projects", None, label(current_sort), cx),
+            )
+            .offset(gpui::Point {
+                x: px(-2.0),
+                y: px(-2.0),
+            })
+            .anchor(anchor)
+            .attach(attach)
+    }
+
     fn new_thread_in_group(
         &mut self,
         _: &NewThreadInGroup,
@@ -7942,6 +8117,9 @@ impl Sidebar {
                     })),
             )
             .child(div().flex_1())
+            .when(!is_archive, |this| {
+                this.child(self.render_project_sort_button(cx))
+            })
             .child(self.render_recent_projects_button(cx))
     }
 
@@ -8507,6 +8685,9 @@ impl Render for Sidebar {
                                     .overflow_hidden()
                                     .on_drop(cx.listener(
                                         |this, dragged: &DraggedProjectGroup, _window, cx| {
+                                            if !Self::is_manual_project_sort(cx) {
+                                                return;
+                                            }
                                             if let Some(mw) = this.multi_workspace.upgrade() {
                                                 mw.update(cx, |mw, cx| {
                                                     mw.move_project_group_to_end(&dragged.key, cx);

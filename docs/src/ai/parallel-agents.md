@@ -25,6 +25,8 @@ Drag the divider to resize the sidebar. Changing the default width updates even 
 
 The “Threads Sidebar Auto Open” setting controls whether opening a folder in an existing window opens the sidebar. Its JSON key is `agent.threads_sidebar.auto_open`.
 
+To automatically sort project groups by their most recently used thread instead of manual order, use the **Sort Projects** button in the sidebar bottom bar or set `agent.threads_sidebar.project_sort_order` to `"recently_used"`.
+
 ### Switching Threads {#switching-threads}
 
 Click any thread in the sidebar to switch to it. The Agent Panel updates to show that thread's conversation.
@@ -71,7 +73,7 @@ The Threads Sidebar can hold multiple projects at once. Each project gets its ow
 
 To add another project to the sidebar, click the **Add Project** button (open-folder icon) in the sidebar bottom bar. The popover that opens lists your recent projects and also provides **Add Local Folders** and **Add Remote Folder** buttons at the bottom.
 
-To reorder project folders, right-click a project header (or open its ellipsis menu) and choose **Move Up**, **Move Down**, **Move to Top**, or **Move to Bottom**. These actions move the whole project group without changing the order of its threads. The project order is saved for the window and restored when you reopen it. **Move to Top** is disabled for the first project, and **Move to Bottom** is disabled for the last.
+To reorder project folders when `agent.threads_sidebar.project_sort_order` is set to `"manual"` (the default), right-click a project header (or open its ellipsis menu) and choose **Move Up**, **Move Down**, **Move to Top**, or **Move to Bottom**. These actions move the whole project group without changing the order of its threads. The project order is saved for the window and restored when you reopen it. **Move to Top** is disabled for the first project, and **Move to Bottom** is disabled for the last. When sorted by `"recently_used"`, manual reordering is disabled and project groups automatically move to the top as their threads receive new activity.
 
 ### Multi-Root Folder Projects {#multi-root-folder-projects}
 
